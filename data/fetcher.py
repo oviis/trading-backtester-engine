@@ -1,6 +1,8 @@
-"""Data fetching from yfinance, ccxt, or CSV files."""
+"""Data fetching from yfinance, ccxt, CSV files, or TradingView (via CDP)."""
 
 from __future__ import annotations
+import json
+import subprocess
 import pandas as pd
 from pathlib import Path
 from backtester.config import YFINANCE_MAP
@@ -133,6 +135,80 @@ def load_csv(path: str | Path, symbol: str = "",
     return df
 
 
+# TradingView resolution mapping (backtester timeframe → TV resolution)
+_TV_RESOLUTIONS = {
+    "1m": "1", "5m": "5", "15m": "15",
+    "1H": "60", "4H": "240", "1D": "1D", "1W": "1W", "1M": "1M",
+}
+
+# Path to the TradingView bar fetcher script
+_TV_FETCH_SCRIPT = Path(__file__).parent.parent.parent / "tradingview-mcp" / "scripts" / "fetch_tv_bars.js"
+
+
+def fetch_tradingview(symbol: str, timeframe: str,
+                      start: str, end: str) -> pd.DataFrame:
+    """
+    Fetch OHLCV data from TradingView Desktop via Chrome DevTools Protocol.
+
+    Requires TradingView running with --remote-debugging-port=9222.
+    Navigates the chart to the symbol/timeframe, then reads ALL loaded bars.
+
+    Args:
+        symbol: e.g. "EURUSD", "BLACKBULL:GBPJPY", "AAPL"
+        timeframe: "1m", "5m", "15m", "1H", "4H", "1D"
+        start: "2025-01-01"
+        end: "2026-04-08"
+
+    Returns:
+        DataFrame with columns: timestamp, open, high, low, close, volume
+    """
+    if not _TV_FETCH_SCRIPT.exists():
+        raise FileNotFoundError(
+            f"TradingView fetch script not found at {_TV_FETCH_SCRIPT}. "
+            "Ensure tradingview-mcp is installed alongside the backtester."
+        )
+
+    tv_tf = _TV_RESOLUTIONS.get(timeframe)
+    if not tv_tf:
+        raise ValueError(f"Unsupported timeframe for TradingView: {timeframe}. "
+                         f"Supported: {list(_TV_RESOLUTIONS.keys())}")
+
+    cmd = ["node", str(_TV_FETCH_SCRIPT), "--symbol", symbol, "--timeframe", tv_tf]
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(
+            f"TradingView bar fetch timed out for {symbol}/{timeframe}. "
+            "Is TradingView running with --remote-debugging-port=9222?"
+        )
+
+    if result.returncode != 0:
+        raise RuntimeError(f"TradingView fetch failed for {symbol}/{timeframe}: {result.stderr.strip()}")
+
+    try:
+        bars = json.loads(result.stdout.strip())
+    except json.JSONDecodeError:
+        raise RuntimeError(f"Could not parse TradingView output for {symbol}/{timeframe}: {result.stdout[:200]}")
+
+    if not bars:
+        raise ValueError(f"No bars returned from TradingView for {symbol} ({timeframe})")
+
+    df = pd.DataFrame(bars)
+    df["timestamp"] = pd.to_datetime(df["time"], unit="s", utc=True)
+    df = df[["timestamp", "open", "high", "low", "close", "volume"]].copy()
+
+    # Filter to requested date range
+    start_dt = pd.Timestamp(start, tz="UTC")
+    end_dt = pd.Timestamp(end, tz="UTC")
+    df = df[(df["timestamp"] >= start_dt) & (df["timestamp"] <= end_dt)]
+
+    df = df.sort_values("timestamp").reset_index(drop=True)
+    df = df.dropna(subset=["open", "high", "low", "close"])
+
+    return df
+
+
 def fetch(symbol: str, timeframe: str, start: str, end: str,
           source: str = "yfinance", **kwargs) -> pd.DataFrame:
     """Universal fetch dispatcher."""
@@ -142,5 +218,7 @@ def fetch(symbol: str, timeframe: str, start: str, end: str,
         return fetch_ccxt(symbol, timeframe, start, end, **kwargs)
     elif source == "csv":
         return load_csv(kwargs["path"], symbol, timeframe)
+    elif source == "tradingview":
+        return fetch_tradingview(symbol, timeframe, start, end)
     else:
-        raise ValueError(f"Unknown data source: {source}")
+        raise ValueError(f"Unknown data source: {source}. Supported: yfinance, ccxt, csv, tradingview")

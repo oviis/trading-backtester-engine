@@ -25,6 +25,7 @@ def _register_strategies():
     from backtester.strategies.footprint_reversals import FootprintReversals
     from backtester.strategies.amd_7h_session import AMD7hSession
     from backtester.strategies.momentum_squeeze import MomentumSqueeze
+    from backtester.strategies.ttfm_pro import TtfmPro
 
     STRATEGY_REGISTRY.update({
         "volume_profile_sweep": VolumeProfileSweep,
@@ -33,6 +34,7 @@ def _register_strategies():
         "footprint_reversals": FootprintReversals,
         "amd_7h_session": AMD7hSession,
         "momentum_squeeze": MomentumSqueeze,
+        "ttfm_pro": TtfmPro,
     })
 
 

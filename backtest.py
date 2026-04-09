@@ -11,9 +11,12 @@ Usage:
     python backtest.py -s dealing_range -S GBPJPY -t 15m --walk-forward
     python backtest.py -s ripster_ema_trend -S RKLB -t 5m --monte-carlo 10000
     python backtest.py --all --validate --significance
+    python backtest.py -s ripster_ema_trend --watchlist       # symbols from TradingView
+    python backtest.py -s ttfm_pro -S AAPL,MSFT,NVDA -t 1H   # tech stocks
 """
 
 import argparse
+import subprocess
 import sys
 import json
 from pathlib import Path
@@ -36,11 +39,48 @@ from backtester.validation.bias_checks import check_survivorship_bias
 
 ALL_STRATEGIES = [
     "volume_profile_sweep", "dealing_range", "footprint_reversals",
-    "ripster_ema_trend", "amd_7h_session", "momentum_squeeze",
+    "ripster_ema_trend", "amd_7h_session", "momentum_squeeze", "ttfm_pro",
 ]
 
 DEFAULT_FOREX_SYMBOLS = ["EURUSD", "GBPJPY", "EURJPY", "GBPUSD", "USDJPY", "AUDJPY"]
+DEFAULT_STOCK_SYMBOLS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AMD"]
 DEFAULT_TIMEFRAMES = ["5m", "15m", "1H"]
+
+# Path to the TradingView watchlist fetcher script
+TV_FETCH_SCRIPT = Path(__file__).parent.parent / "tradingview-mcp" / "scripts" / "fetch_watchlist.js"
+
+
+def fetch_tv_watchlist(strip_broker: bool = True) -> list[str]:
+    """Fetch symbols from the currently open TradingView watchlist via CDP."""
+    if not TV_FETCH_SCRIPT.exists():
+        print(f"ERROR: TradingView fetch script not found at {TV_FETCH_SCRIPT}")
+        sys.exit(1)
+
+    args = ["node", str(TV_FETCH_SCRIPT)]
+    if strip_broker:
+        args.append("--strip-broker")
+
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        print("ERROR: TradingView watchlist fetch timed out. Is TradingView running with --remote-debugging-port=9222?")
+        sys.exit(1)
+
+    if result.returncode != 0:
+        print(f"ERROR: Watchlist fetch failed: {result.stderr.strip()}")
+        sys.exit(1)
+
+    try:
+        symbols = json.loads(result.stdout.strip())
+    except json.JSONDecodeError:
+        print(f"ERROR: Could not parse watchlist output: {result.stdout[:200]}")
+        sys.exit(1)
+
+    if not symbols:
+        print("ERROR: Watchlist is empty. Make sure a watchlist is open in TradingView's right panel.")
+        sys.exit(1)
+
+    return symbols
 
 
 def main():
@@ -53,6 +93,8 @@ Examples:
   python backtest.py -s volume_profile_sweep -S EURUSD,GBPJPY -t 15m
   python backtest.py -s dealing_range -S GBPJPY -t 15m --walk-forward
   python backtest.py --all --validate --monte-carlo 10000
+  python backtest.py -s ripster_ema_trend --watchlist -t 1H
+  python backtest.py -s ttfm_pro --stocks -t 1H,4H
         """
     )
     parser.add_argument("-s", "--strategy", type=str, default="",
@@ -68,7 +110,7 @@ Examples:
     parser.add_argument("--capital", type=float, default=100_000,
                         help="Initial capital (default: 100000)")
     parser.add_argument("--source", type=str, default="yfinance",
-                        help="Data source: yfinance, ccxt, csv")
+                        help="Data source: yfinance, ccxt, csv, tradingview")
     parser.add_argument("--csv", type=str, default="",
                         help="Path to CSV file (overrides symbol/source)")
     parser.add_argument("--workers", type=int, default=0,
@@ -79,6 +121,10 @@ Examples:
                         help="Strategy params as JSON string")
     parser.add_argument("--all", action="store_true",
                         help="Run all strategies on default forex symbols")
+    parser.add_argument("--stocks", action="store_true",
+                        help="Use default tech stock symbols (AAPL, MSFT, NVDA, etc.)")
+    parser.add_argument("--watchlist", action="store_true",
+                        help="Fetch symbols from open TradingView watchlist (requires TV with debug port 9222)")
     parser.add_argument("--validate", action="store_true",
                         help="Run full validation suite (MC + significance)")
     parser.add_argument("--monte-carlo", type=int, default=0,
@@ -91,14 +137,46 @@ Examples:
                         help="Walk-forward train period in months (default: 6)")
     parser.add_argument("--wf-test", type=int, default=1,
                         help="Walk-forward test period in months (default: 1)")
+    parser.add_argument("-x", "--exclude", type=str, default="",
+                        help="Strategy name(s) to exclude, comma-separated")
     parser.add_argument("--no-cache", action="store_true",
                         help="Force re-download data")
     parser.add_argument("--no-plots", action="store_true",
                         help="Skip generating charts")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Verbose output")
+    parser.add_argument("--cleanup", action="store_true",
+                        help="Delete all results (JSON, CSV, PNG) and start fresh")
+    parser.add_argument("--cleanup-cache", action="store_true",
+                        help="Delete data cache (SQLite) to re-download all data")
 
     args = parser.parse_args()
+
+    # Handle cleanup before anything else
+    if args.cleanup or args.cleanup_cache:
+        import shutil
+        output_dir = Path(args.output_dir) if args.output_dir else RESULTS_DIR
+        if args.cleanup:
+            if output_dir.exists():
+                count = len(list(output_dir.iterdir()))
+                shutil.rmtree(output_dir)
+                output_dir.mkdir(parents=True, exist_ok=True)
+                print(f"  Cleaned up {count} files from {output_dir}/")
+            else:
+                print(f"  Nothing to clean: {output_dir}/ does not exist")
+        if args.cleanup_cache:
+            from backtester.config import DATA_CACHE_DB
+            cache_path = Path(DATA_CACHE_DB)
+            if cache_path.exists():
+                cache_path.unlink()
+                print(f"  Deleted data cache: {cache_path}")
+            else:
+                print(f"  No cache to delete: {cache_path}")
+        # If cleanup-only (no strategy flags), exit
+        if not args.all and not args.strategy:
+            print("  Done. Run again with -s or --all to start a fresh backtest.")
+            sys.exit(0)
+
     _register_strategies()
 
     # Resolve strategies
@@ -109,6 +187,14 @@ Examples:
     else:
         strategies = ["volume_profile_sweep"]
 
+    # Exclude strategies
+    if args.exclude:
+        excluded = {s.strip() for s in args.exclude.split(",")}
+        strategies = [s for s in strategies if s not in excluded]
+        if not strategies:
+            print("ERROR: All strategies were excluded.")
+            sys.exit(1)
+
     # Validate strategy names
     for s in strategies:
         if s not in STRATEGY_REGISTRY:
@@ -116,8 +202,14 @@ Examples:
             sys.exit(1)
 
     # Resolve symbols
-    if args.symbols:
+    if args.watchlist:
+        print("  Fetching symbols from TradingView watchlist...")
+        symbols = fetch_tv_watchlist(strip_broker=True)
+        print(f"  Found {len(symbols)} symbols: {', '.join(symbols)}")
+    elif args.symbols:
         symbols = [s.strip() for s in args.symbols.split(",")]
+    elif args.stocks:
+        symbols = DEFAULT_STOCK_SYMBOLS
     elif args.all:
         symbols = DEFAULT_FOREX_SYMBOLS
     else:

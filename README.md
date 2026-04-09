@@ -12,8 +12,11 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# Run all 6 strategies on default forex symbols
+# Run all 7 strategies on default forex symbols
 ./run.sh --all
+
+# Run only ripster + ttfm_pro
+./run.sh -s ripster_ema_trend,ttfm_pro -t 1H,4H
 
 # Results appear in results/
 cat results/summary.csv
@@ -23,7 +26,7 @@ cat results/ranking.json
 ## CLI Usage
 
 ```bash
-# Run all strategies (6) on default forex pairs (6) x default timeframes
+# Run all 7 strategies on default forex pairs (6) x default timeframes
 ./run.sh --all
 
 # Single strategy, specific symbols and timeframe
@@ -31,6 +34,15 @@ cat results/ranking.json
 
 # Multiple strategies and timeframes
 ./run.sh -s dealing_range,footprint_reversals -S GBPJPY -t 5m,15m
+
+# Run only ripster + ttfm_pro, exclude the rest
+./run.sh --all -x volume_profile_sweep,dealing_range,footprint_reversals,amd_7h_session,momentum_squeeze -t 1H,4H
+
+# Tech stocks (default: AAPL, MSFT, NVDA, AMZN, GOOGL, META, TSLA, AMD)
+./run.sh -s ripster_ema_trend --stocks -t 1H,4H
+
+# Specific stocks
+./run.sh -s ttfm_pro -S AAPL,NVDA,TSLA -t 1H
 
 # Full validation suite (Monte Carlo + significance tests)
 ./run.sh --all --validate
@@ -63,6 +75,53 @@ cat results/ranking.json
 ./run.sh --all -v
 ```
 
+### TradingView Data Source
+
+Use real chart data from TradingView Desktop instead of yfinance. Requires TradingView running with the debug port.
+
+**Setup (one-time):**
+```bash
+# Launch TradingView with debug port enabled
+./tradingview-mcp/scripts/launch_tv_debug_mac.sh
+
+# Or manually: open TradingView, then restart it with:
+# /Applications/TradingView.app/Contents/MacOS/TradingView --remote-debugging-port=9222
+```
+
+**Usage:**
+```bash
+# Fetch symbols from your open TradingView watchlist (e.g. Forex_blackbul)
+# Open the watchlist panel in TradingView first, then:
+./run.sh -s ripster_ema_trend,ttfm_pro --watchlist --source tradingview -t 1H,4H
+
+# Tech stocks with TradingView data
+./run.sh -s ripster_ema_trend --stocks --source tradingview -t 1H,4H
+
+# Specific symbols with TradingView data
+./run.sh -s ttfm_pro -S AAPL,NVDA --source tradingview -t 1H
+
+# Watchlist symbols but yfinance data (default)
+./run.sh -s ripster_ema_trend --watchlist -t 1H
+```
+
+Data fetched from TradingView gets cached in SQLite (`data_cache.db`), so subsequent runs are instant.
+
+### Cleanup / Start Fresh
+
+```bash
+# Delete all results (JSON, CSV, PNG) — start fresh
+./run.sh --cleanup
+
+# Delete data cache to force re-download
+./run.sh --cleanup-cache
+
+# Cleanup + immediately run fresh backtest
+./run.sh --cleanup -s ripster_ema_trend,ttfm_pro --stocks --source tradingview -t 1H,4H
+
+# Nuclear option: wipe everything and re-run all
+./run.sh --cleanup --cleanup-cache --all --source tradingview -t 1H,4H
+```
+
 ### All CLI Flags
 
 | Flag | Default | Description |
@@ -70,15 +129,18 @@ cat results/ranking.json
 | `-s, --strategy` | `volume_profile_sweep` | Strategy name(s), comma-separated |
 | `-S, --symbols` | Default forex set | Symbol(s), comma-separated |
 | `-t, --timeframes` | `15m` | Timeframe(s): 1m, 5m, 15m, 1H, 4H, 1D |
+| `-x, --exclude` | — | Exclude strategy name(s), comma-separated |
 | `--start` | 1 year ago | Start date (YYYY-MM-DD) |
 | `--end` | Today | End date (YYYY-MM-DD) |
 | `--capital` | 100,000 | Initial capital |
-| `--source` | `yfinance` | Data source: yfinance, ccxt, csv |
+| `--source` | `yfinance` | Data source: yfinance, ccxt, csv, **tradingview** |
 | `--csv` | — | Path to CSV file (overrides source) |
 | `--workers` | CPU count - 1 | Max parallel workers |
 | `--output-dir` | `results/` | Output directory |
 | `--params` | — | Strategy params as JSON string |
-| `--all` | false | Run all 6 strategies on default symbols |
+| `--all` | false | Run all 7 strategies on default forex symbols |
+| `--stocks` | false | Use default tech stocks (AAPL, MSFT, NVDA, etc.) |
+| `--watchlist` | false | Fetch symbols from open TradingView watchlist |
 | `--validate` | false | Full validation: MC 10k + significance |
 | `--monte-carlo N` | 0 | Monte Carlo with N simulations |
 | `--significance` | false | Statistical significance tests |
@@ -87,18 +149,21 @@ cat results/ranking.json
 | `--wf-test` | 1 | Walk-forward test period (months) |
 | `--no-cache` | false | Force re-download data |
 | `--no-plots` | false | Skip chart generation |
+| `--cleanup` | false | Delete all results and start fresh |
+| `--cleanup-cache` | false | Delete data cache (SQLite) |
 | `-v, --verbose` | false | Verbose output |
 
 ## Strategies
 
-| # | Strategy | Focus | Key Confluences |
-|---|----------|-------|-----------------|
-| 1 | **volume_profile_sweep** (PRIMARY) | FOREX session VP | 10-layer scoring: HTF bias, VWAP, sweep, delta divergence, absorption, imbalance, midnight sweep, ADX |
-| 2 | **dealing_range** | FOREX DRT levels | DRT 25/50/75, HTF bias, killzone, midnight/session sweep, FVG |
-| 3 | **footprint_reversals** | FOREX/Crypto | 7-layer confluence: HTF bias, midnight sweep, session sweep, EMA cloud, delta divergence, absorption, candle |
-| 4 | **ripster_ema_trend** | Tech stocks | EMA clouds + ADX + dual HTF EMA + pullback dip/bounce |
-| 5 | **amd_7h_session** | ES/Forex | 7am-3pm EST window + sweep + reversal + EMA |
-| 6 | **momentum_squeeze** | Stocks/Forex | TTM squeeze + 4-layer scoring + 3-tranche exit |
+| # | Strategy | Version | Focus | Key Confluences |
+|---|----------|---------|-------|-----------------|
+| 1 | **volume_profile_sweep** | — | FOREX session VP | 10-layer scoring: HTF bias, VWAP, sweep, delta divergence, absorption, imbalance, midnight sweep, ADX |
+| 2 | **dealing_range** | — | FOREX DRT levels | DRT 25/50/75, HTF bias, killzone, midnight/session sweep, FVG |
+| 3 | **footprint_reversals** | — | FOREX/Crypto | 7-layer confluence: HTF bias, midnight sweep, session sweep, EMA cloud, delta divergence, absorption, candle |
+| 4 | **ripster_ema_trend** | V9 | Stocks/Forex | 1H EMA 34/50 cloud retest + 4H EMA21 bias + ADX + gates scoring |
+| 5 | **amd_7h_session** | — | ES/Forex | 7am-3pm EST window + sweep + reversal + EMA |
+| 6 | **momentum_squeeze** | — | Stocks/Forex | TTM squeeze + 4-layer scoring + 3-tranche exit |
+| 7 | **ttfm_pro** | V2 | Forex | C2 displacement → CISD → C3/C4 retracement entry (Ali Khan DRT model) |
 
 ### Adding a New Strategy
 
@@ -252,7 +317,7 @@ backtester/
 ├── requirements.txt        # pandas, numpy, yfinance, matplotlib, scipy, ccxt
 │
 ├── data/
-│   ├── fetcher.py          # yfinance, ccxt, CSV data fetching
+│   ├── fetcher.py          # yfinance, ccxt, CSV, TradingView data fetching
 │   ├── cache.py            # SQLite OHLCV cache
 │   ├── quality.py          # Data quality checks (gaps, outliers, stale bars)
 │   └── resampler.py        # Base-to-HTF resampling with lookahead prevention
@@ -274,14 +339,15 @@ backtester/
 │   ├── order_flow.py       # Delta proxy, CVD, absorption, imbalance, divergence
 │   └── htf.py              # HTF bias, DRT levels (DRH/75/50/25/DRL)
 │
-├── strategies/             # 6 strategies
+├── strategies/             # 7 strategies
 │   ├── base.py             # Strategy ABC + Order/Position/Bar/TradeRecord dataclasses
 │   ├── volume_profile_sweep.py   # PRIMARY: 10-confluence FOREX VP strategy
 │   ├── dealing_range.py
 │   ├── footprint_reversals.py
-│   ├── ripster_ema_trend.py
+│   ├── ripster_ema_trend.py      # V9: 1H EMA 34/50 cloud + 4H bias
 │   ├── amd_7h_session.py
-│   └── momentum_squeeze.py
+│   ├── momentum_squeeze.py
+│   └── ttfm_pro.py               # V2: C2→CISD→C3/C4 state machine
 │
 ├── risk/
 │   ├── position_sizer.py   # ATR-based sizing with session/daily range scaling
@@ -308,21 +374,40 @@ backtester/
 └── results/                # Output directory (gitignored)
 ```
 
-## Data
+## Data Sources
 
-### Default Source: yfinance
+### yfinance (default)
 
-Forex symbols auto-mapped (e.g., `EURUSD` -> `EURUSD=X`). SQLite cache at `data_cache.db` avoids re-downloads.
+Forex symbols auto-mapped (e.g., `EURUSD` -> `EURUSD=X`). SQLite cache at `data_cache.db` avoids re-downloads. Max 60 days of 1m data, 730 days for higher TFs.
+
+### TradingView (`--source tradingview`)
+
+Reads OHLCV bars directly from TradingView Desktop via Chrome DevTools Protocol. This gives you the **exact same data** you see on your charts — broker-specific feeds, clean forex data, stocks, indices, crypto.
+
+**How it works:**
+1. TradingView must be running with `--remote-debugging-port=9222`
+2. The backtester navigates the chart to each symbol/timeframe via CDP
+3. Reads ALL loaded bars from chart memory (typically 5,000-20,000 bars)
+4. Data gets cached in SQLite — subsequent runs are instant
+
+**Requirements:**
+- TradingView Desktop (not web) — launched with debug port
+- `node` available on PATH (for the CDP bridge script)
+- `chrome-remote-interface` npm package (installed in `tradingview-mcp/`)
+
+### ccxt
+
+Crypto exchange data via `ccxt` library. Use `--source ccxt`.
+
+### CSV
+
+Custom CSV files via `--source csv --csv /path/to/file.csv`. Flexible column detection.
 
 ### Supported Watchlist (Forex_Blackbull)
 
 - **17 Forex pairs**: EURUSD, GBPUSD, USDJPY, GBPJPY, EURJPY, AUDUSD, AUDJPY, NZDUSD, NZDJPY, USDCAD, USDCHF, EURGBP, EURAUD, GBPAUD, EURNZD, GBPNZD, CADJPY
 - **7 Indices**: US30, US500, US100, DE40, UK100, JP225, AU200
-- **8 Currency futures**: DX-Y.NYB (DXY), 6E, 6B, 6J, 6S, 6C, 6A, 6N
-
-### Data Limitations
-
-yfinance provides max 60 days of 1m data, 730 days for higher TFs. For deeper intraday history, use CSV import or TradingView MCP data export.
+- **8 Default tech stocks** (via `--stocks`): AAPL, MSFT, NVDA, AMZN, GOOGL, META, TSLA, AMD
 
 ## Dependencies
 
