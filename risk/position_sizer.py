@@ -62,11 +62,14 @@ class PositionSizer:
                 size_factor *= 1.2
 
         adjusted_risk = min(base_risk * size_factor, equity * self.max_risk_pct)
-        qty = adjusted_risk / (r_unit * point_value)
 
-        # Round to mini-lots for forex
-        if lot_size == 100_000:
+        # For forex: qty in lots = risk / (r_unit_in_price * lot_size)
+        # For equities: qty in shares = risk / (r_unit_in_price * point_value)
+        if lot_size >= 100_000:
+            qty = adjusted_risk / (r_unit * lot_size)
             qty = round(qty, 2)  # 0.01 = micro lot
+        else:
+            qty = adjusted_risk / (r_unit * point_value)
 
         return SizeResult(
             qty=max(qty, 0.01),

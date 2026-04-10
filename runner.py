@@ -19,23 +19,31 @@ from backtester.costs.transaction import ForexCostModel, EquityCostModel
 STRATEGY_REGISTRY = {}
 
 def _register_strategies():
-    from backtester.strategies.volume_profile_sweep import VolumeProfileSweep
+    """Register active strategies. Inactive ones live in strategies/_inactive/."""
     from backtester.strategies.ripster_ema_trend import RipsterEmaTrend
-    from backtester.strategies.dealing_range import DealingRange
-    from backtester.strategies.footprint_reversals import FootprintReversals
-    from backtester.strategies.amd_7h_session import AMD7hSession
-    from backtester.strategies.momentum_squeeze import MomentumSqueeze
     from backtester.strategies.ttfm_pro import TtfmPro
+    from backtester.strategies.multi_fractal_model import MultiFractalModel
 
     STRATEGY_REGISTRY.update({
-        "volume_profile_sweep": VolumeProfileSweep,
         "ripster_ema_trend": RipsterEmaTrend,
-        "dealing_range": DealingRange,
-        "footprint_reversals": FootprintReversals,
-        "amd_7h_session": AMD7hSession,
-        "momentum_squeeze": MomentumSqueeze,
         "ttfm_pro": TtfmPro,
+        "multi_fractal_model": MultiFractalModel,
     })
+
+
+def _register_inactive(name: str):
+    """Lazy-load one inactive strategy by name (for reactivation)."""
+    import importlib
+    mod = importlib.import_module(f"backtester.strategies._inactive.{name}")
+    cls_map = {
+        "volume_profile_sweep": "VolumeProfileSweep",
+        "dealing_range": "DealingRange",
+        "footprint_reversals": "FootprintReversals",
+        "amd_7h_session": "AMD7hSession",
+        "momentum_squeeze": "MomentumSqueeze",
+    }
+    cls = getattr(mod, cls_map[name])
+    STRATEGY_REGISTRY[name] = cls
 
 
 def _is_forex(symbol: str) -> bool:

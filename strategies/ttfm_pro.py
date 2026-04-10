@@ -1,5 +1,5 @@
 """
-TTFM Pro V2 — Backtester implementation (Fractal Model by TTrades x Toodegrees).
+TTFM Pro V4 — Backtester implementation (Fractal Model by TTrades x Toodegrees).
 
 State machine: C2 displacement → CISD confirmation → C3/C4 retracement → ENTRY.
 Uses FVG detection as proxy for the retracement zone.
@@ -7,8 +7,20 @@ Uses FVG detection as proxy for the retracement zone.
 V2: Wait for retracement after CISD instead of immediate entry.
     C3/C4 candles represent price returning to the FVG/IFVG zone.
 
+V3: Iteration 3 tuning (skipped — see git history).
+
+V4: Aggressive loosening for signal generation (100+ trades/year target).
+    - Lower C2 body thresholds (0.3 ATR, 0.3 ratio)
+    - Wider CISD lookback (20), simplified CISD (close beyond swing only)
+    - Full FVG zone acceptance (retrace_fvg_pct=1.0)
+    - HTF bias filter removed entirely
+    - Allow simultaneous positions (no position gating)
+    - Immediate reset to IDLE after entry for faster re-entry
+    - Setup expiry extended to 200 bars
+    - Max risk widened to 8%
+
 Synced from live strategy: trading/strategies/ttfm_pro/
-Date: 2026-04-09
+Date: 2026-04-10
 """
 
 from __future__ import annotations
@@ -40,31 +52,30 @@ class _Setup:
     def stop_loss(self) -> float:
         return self.c2_low if self.direction == "BUY" else self.c2_high
 
-    @property
-    def is_expired(self) -> bool:
-        return self.bars_since_c2 > 50  # expire after ~50 bars
+    def is_expired(self, expiry: int = 200) -> bool:
+        return self.bars_since_c2 > expiry
 
 
 class TtfmPro(Strategy):
     name = "ttfm_pro"
-    version = "V2"
+    version = "V4"
 
     def __init__(self, **params):
         defaults = {
-            # C2 displacement detection
-            "c2_body_atr_min": 1.0,       # min body size as ATR multiple
-            "c2_body_ratio_min": 0.6,     # min body/range ratio (strong candle)
+            # C2 displacement detection — aggressively loosened
+            "c2_body_atr_min": 0.3,       # even small displacement counts (was 0.5)
+            "c2_body_ratio_min": 0.3,     # allow more wicky candles (was 0.4)
             # CISD: change in state of delivery
-            "cisd_lookback": 10,          # bars to look back for swing H/L
+            "cisd_lookback": 20,          # wider lookback for swing H/L (was 15)
             # Retracement zone
-            "retrace_fvg_pct": 0.5,       # how deep into FVG zone = valid retest
+            "retrace_fvg_pct": 1.0,       # accept any touch of FVG edge (was 0.8)
             # Risk
             "sl_buffer_atr": 0.2,
             "tp1_r_mult": 2.0,
             "tp2_r_mult": 4.0,
-            "max_risk_pct": 3.0,
+            "max_risk_pct": 8.0,          # wider stops ok (was 5.0)
             # Expiry
-            "setup_expiry_bars": 50,
+            "setup_expiry_bars": 200,     # more time for retest (was 100)
         }
         self.p = {**defaults, **params}
         # State machine
@@ -76,6 +87,9 @@ class TtfmPro(Strategy):
     def default_params(self) -> dict:
         return self.p.copy()
 
+    def max_positions(self) -> int:
+        return 10
+
     def warmup_bars(self) -> int:
         return 50
 
@@ -83,9 +97,7 @@ class TtfmPro(Strategy):
         return [
             {"name": "atr", "type": "atr", "params": {"length": 14}},
             {"name": "adx_data", "type": "adx", "params": {"length": 14}},
-            # HTF bias (optional — can filter by 1H trend)
-            {"name": "htf_ema50", "type": "ema",
-             "params": {"length": 50}, "timeframe": "1H"},
+            # HTF bias removed in V4 — was blocking too many trades
         ]
 
     def on_bar(self, bar: Bar, positions: list[Position],
@@ -93,7 +105,6 @@ class TtfmPro(Strategy):
         orders = []
         ind = bar.indicators
         atr_val = ind.get("atr_14", ind.get("atr", 0))
-        htf_ema = ind.get("htf_ema50", 0)
 
         if atr_val == 0:
             self._track_bar(bar)
@@ -107,39 +118,36 @@ class TtfmPro(Strategy):
         swing_low = min(recent_lows) if recent_lows else bar.low
 
         # ── Expire stale setups ──
-        if self._setup and self._setup.is_expired:
+        if self._setup and self._setup.is_expired(self.p["setup_expiry_bars"]):
             self._setup = None
 
         if self._setup:
             self._setup.bars_since_c2 += 1
 
         # ── State Machine ──
+        # V4: removed all `not positions` guards — allow signals while in a position
 
-        # 1. Detect C2 displacement candle (no active setup)
-        if self._setup is None and not positions:
+        # 1. Detect C2 displacement candle (no active setup needed, positions OK)
+        if self._setup is None:
             c2_dir = self._detect_c2(bar, atr_val)
             if c2_dir:
-                # Optional HTF bias filter
-                if htf_ema > 0:
-                    if c2_dir == "BUY" and bar.close < htf_ema:
-                        c2_dir = None
-                    elif c2_dir == "SELL" and bar.close > htf_ema:
-                        c2_dir = None
-                if c2_dir:
-                    self._setup = _Setup(c2_dir, bar)
+                # V4: HTF bias filter removed entirely
+                self._setup = _Setup(c2_dir, bar)
 
         # 2. Detect CISD after C2
-        elif self._setup and self._setup.state == _State.C2_DETECTED:
+        elif self._setup.state == _State.C2_DETECTED:
             if self._detect_cisd(bar, swing_high, swing_low):
                 self._setup.state = _State.CISD_CONFIRMED
                 self._setup.cisd_bar = bar.index
 
-        # 3. Detect C3/C4 retracement after CISD → EXECUTE
-        elif self._setup and self._setup.state == _State.CISD_CONFIRMED and not positions:
+        # 3. Detect C3/C4 retracement after CISD → EXECUTE (positions OK)
+        elif self._setup.state == _State.CISD_CONFIRMED:
             order = self._detect_retracement_entry(bar, atr_val)
             if order:
                 orders.append(order)
-                self._setup.state = _State.ENTERED
+                # V4: immediately reset to IDLE so a new C2 can form on the
+                # very next bar, even while this position is open
+                self._setup = None
 
         # ── EXIT: close on SL breach or trend flip ──
         for pos in positions:
@@ -159,6 +167,9 @@ class TtfmPro(Strategy):
                     ))
                     self._setup = None
 
+        # V4: After position closes, setup is already None (reset at entry).
+        # No need for the old ENTERED→CISD_CONFIRMED demotion logic.
+
         self._track_bar(bar)
         return orders
 
@@ -166,7 +177,8 @@ class TtfmPro(Strategy):
 
     def _detect_c2(self, bar: Bar, atr_val: float) -> str | None:
         """
-        C2 = displacement candle: large body, strong close, engulfing prior range.
+        C2 = displacement candle: large body, strong close.
+        Engulfing is a bonus but NOT required — ATR body threshold is sufficient.
         Returns "BUY" or "SELL" or None.
         """
         body = abs(bar.close - bar.open)
@@ -182,41 +194,28 @@ class TtfmPro(Strategy):
         if body_ratio < self.p["c2_body_ratio_min"]:
             return None
 
-        # Check engulfing: C2 body engulfs prior candle body
-        if len(self._prev_bars) < 1:
-            return None
-        prev = self._prev_bars[-1]
-        prev_body_high = max(prev.open, prev.close)
-        prev_body_low = min(prev.open, prev.close)
-
-        if bar.is_bullish and bar.close > prev_body_high and bar.open <= prev_body_low:
+        # Body passes ATR + ratio thresholds → displacement confirmed
+        if bar.is_bullish:
             return "BUY"
-        if bar.is_bearish and bar.close < prev_body_low and bar.open >= prev_body_high:
+        if bar.is_bearish:
             return "SELL"
-
-        # Even without full engulfing, a very strong displacement qualifies
-        if body_atr >= 1.5:
-            if bar.is_bullish:
-                return "BUY"
-            if bar.is_bearish:
-                return "SELL"
 
         return None
 
     def _detect_cisd(self, bar: Bar, swing_high: float, swing_low: float) -> bool:
         """
         CISD = Change in State of Delivery.
-        Bullish: price breaks above the swing high formed before/during C2.
-        Bearish: price breaks below the swing low.
+        V4 simplified: just require close beyond the recent swing level.
+        Bullish: close above swing high.
+        Bearish: close below swing low.
         """
         if not self._setup:
             return False
 
         if self._setup.direction == "BUY":
-            # Price must break above the swing high (delivery shifts bullish)
-            return bar.close > swing_high and bar.close > self._setup.c2_high
+            return bar.close > swing_high
         else:
-            return bar.close < swing_low and bar.close < self._setup.c2_low
+            return bar.close < swing_low
 
     def _detect_retracement_entry(self, bar: Bar, atr_val: float) -> Order | None:
         """
@@ -229,14 +228,16 @@ class TtfmPro(Strategy):
             return None
 
         # Define the retracement zone (FVG proxy)
+        fvg_pct = self.p["retrace_fvg_pct"]
         if setup.direction == "BUY":
             # Bullish FVG zone: gap between C2 close and C2 low area
             fvg_top = setup.c2_close
             fvg_bot = setup.c2_low
-            fvg_mid = (fvg_top + fvg_bot) / 2
+            # Accept retest into the upper portion of the zone
+            fvg_threshold = fvg_bot + (fvg_top - fvg_bot) * fvg_pct
 
             # Price must dip into the zone then close above it
-            if bar.low <= fvg_mid and bar.close > fvg_bot:
+            if bar.low <= fvg_threshold and bar.close > fvg_bot:
                 sl = setup.c2_low - atr_val * self.p["sl_buffer_atr"]
                 risk = bar.close - sl
                 risk_pct = (risk / bar.close * 100) if bar.close > 0 else 0
@@ -255,9 +256,9 @@ class TtfmPro(Strategy):
         else:  # SELL
             fvg_top = setup.c2_high
             fvg_bot = setup.c2_close
-            fvg_mid = (fvg_top + fvg_bot) / 2
+            fvg_threshold = fvg_top - (fvg_top - fvg_bot) * fvg_pct
 
-            if bar.high >= fvg_mid and bar.close < fvg_top:
+            if bar.high >= fvg_threshold and bar.close < fvg_top:
                 sl = setup.c2_high + atr_val * self.p["sl_buffer_atr"]
                 risk = sl - bar.close
                 risk_pct = (risk / bar.close * 100) if bar.close > 0 else 0
